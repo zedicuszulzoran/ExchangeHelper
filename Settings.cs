@@ -12,8 +12,26 @@ public class ExchangeHelperSettings : ISettings
 
     public const string BestValue = "Best of Divine, Chaos or Exalted";
 
-    [Menu("Get Paid In", "Best of Divine, Chaos or Exalted: uses the one that should be worth the most soon for each item")]
+    [Menu("Sell From The Stash", "On: you choose I Want, and SELL ONE Ctrl+clicks a green square in the stash tab that's open. Off: it picks everything from the exchange's own lists")]
+    public ToggleNode SellFromStash { get; set; } = new(true);
+
+    [Menu("Get Paid In", "Only used when Sell From The Stash is off. Best of Divine, Chaos or Exalted: uses the one that should be worth the most soon for each item")]
     public ListNode GetPaidIn { get; set; } = new() { Value = BestValue, Values = [BestValue, "Exalted Orb", "Chaos Orb", "Divine Orb"] };
+
+    [Menu("Open The Stash For Me", "SELL ONE opens your stash when it's closed. Your stash has to be in view and not behind a window")]
+    public ToggleNode OpenStash { get; set; } = new(true);
+
+    [Menu("Go To The Next Tab", "When a stash tab has nothing to sell, SELL ONE looks through your other tabs until it finds something")]
+    public ToggleNode NextTab { get; set; } = new(true);
+
+    [Menu("Choose I Want When It's Empty", "Picks Exalted Orbs, or your Get Paid In currency. It never changes one you chose")]
+    public ToggleNode ChooseWant { get; set; } = new(true);
+
+    [Menu("Smallest Sale (exalted)", "Skips anything worth less than this all together. 0 sells everything")]
+    public RangeNode<float> SmallestSale { get; set; } = new(3, 0, 50);
+
+    [Menu("Smallest Sale Starts After League Day", "Small sales are still worth it in the first days of a league")]
+    public RangeNode<int> SmallestSaleAfterDay { get; set; } = new(2, 0, 30);
 
     [Menu("Press Place Order", "On: SELL ONE places the order too, one for each click. Off: it fills in the amounts and you press it")]
     public ToggleNode PlaceOrder { get; set; } = new(true);
@@ -30,7 +48,7 @@ public class ExchangeHelperSettings : ISettings
     [Menu("Wait For A Better Price", "Off: sells straight away at what buyers pay now. On: matches the cheapest other seller, which can take a while")]
     public ToggleNode WaitForBetterPrice { get; set; } = new(false);
 
-    [Menu("Also List EndgameHelper Use Or Sell Items", "Off: only lists items with a green box in NinjaPricer, which are likely to lose value soon")]
+    [Menu("Also List EndgameHelper Use Or Sell Items", "Only used when Sell From The Stash is off. Off: only lists items with a green box in NinjaPricer, which are likely to lose value soon")]
     public ToggleNode AlsoUseOrSell { get; set; } = new(false);
 
     [Menu("Keep This Many Of Each", "Never sells your last few of any item. Set a bigger number for single items at the bottom")]

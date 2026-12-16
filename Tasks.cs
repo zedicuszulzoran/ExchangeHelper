@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using ExileCore2.PoEMemory;
 using ExileCore2.Shared;
+using RectangleF = ExileCore2.Shared.RectangleF;
 
 namespace ExchangeHelper;
 
@@ -12,7 +13,7 @@ namespace ExchangeHelper;
 /// </summary>
 public class Tasks(ExchangeWindow window, Hand hand, Action<string> say, Action<string> note, Func<int> tries)
 {
-    private const int MostScrolls = 60, OffersTimeoutMs = 2500, ChosenTimeoutMs = 1200;
+    private const int MostScrolls = 60, OffersTimeoutMs = 2500, ChosenTimeoutMs = 1200, StashTimeoutMs = 7000, TabTimeoutMs = 500, MostCollects = 20;
 
     /// <summary>Opens the "I Have" list, which is the only place that says what you own.</summary>
     public async SyncTask<bool> OpenOwned()
@@ -50,6 +51,44 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say, Action<
         say($"Picked {item}.");
         return true;
     }
+
+    /// <summary>Ctrl+clicks an item in the stash, which puts it in the I Have box.</summary>
+    /// <param name="find">Where it is and how many there are, or null when it's gone.</param>
+    public async SyncTask<bool> PickFromStash(string item, Func<(RectangleF Where, int Count)?> find)
+    {
+        bool Chosen() => window.Panel?.OfferedItemType?.BaseName == item;
+        if (Chosen())
+        {
+            await hand.Until(() => window.OffersShown().Length > 0); // I Want may have only just been chosen
+            return !hand.Stopped || Stop();
+        }
+        string before = window.OffersShown();
+        int? had = find()?.Count;
+        for (int i = 1; i <= tries() && !Chosen(); i++)
+        {
+            // Fewer than before means the click moved some to your inventory, so clicking again would move more
+            if (find() is not { } square || square.Count != had) return Stop($"{item} moved, so I stopped. Check your inventory.");
+            if (!await hand.Click(square.Where, holdControl: true)) return Stop();
+            if (await hand.Until(Chosen, ChosenTimeoutMs)) break;
+            if (hand.Stopped) return Stop();
+            note($"try {i}: Ctrl+clicked {item} at {square.Where.Center.X:0},{square.Where.Center.Y:0}, I Have says {window.Panel?.OfferedItemType?.BaseName ?? "nothing"}.");
+        }
+        if (!Chosen()) return Stop($"{item} didn't go into I Have. Click SELL ONE for the next.");
+        // The offers for the old pair can stay on show for a moment
+        await hand.Until(() => window.OffersShown() is { Length: > 0 } now && now != before, OffersTimeoutMs);
+        return !hand.Stopped || Stop();
+    }
+
+    /// <summary>Why the item in the boxes can't be sold for enough right now, or null when it can.</summary>
+    public string WhyNot(int count, PriceMode mode, Func<string, int, bool> accept)
+    {
+        string item = window.Panel?.OfferedItemType?.BaseName, currency = window.Panel?.WantedItemType?.BaseName;
+        if (window.Buyers().Count + window.Sellers().Count == 0) return $"nobody is trading {item} for {currency}";
+        if (SaleMath.Price(count, window.Buyers(), window.Sellers(), mode) is not { } amounts) return $"{count} {item} isn't enough for one {currency}";
+        return accept(currency, amounts.Want) ? null : $"{amounts.Want} {currency} is too low for {count} {item}";
+    }
+
+    public async SyncTask<bool> WaitForRelease() => await hand.WaitForRelease() || Stop();
 
     /// <summary>True when the last PickFirst stopped because no currency pays enough.</summary>
     public bool NotWorthIt { get; private set; }
@@ -151,18 +190,55 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say, Action<
 
     private static int Shown(Element box) => ExchangeWindow.Number(box);
 
-    /// <summary>Takes the items from one order.</summary>
-    public async SyncTask<bool> Collect()
+    /// <summary>Takes the items from every finished order, one after the other. Stops when one won't come, such as with a full inventory.</summary>
+    public async SyncTask<bool> CollectAll()
     {
         if (!await hand.WaitForRelease()) return Stop();
-        var ready = window.Ready();
-        if (ready.Count == 0) return Stop("Nothing is ready to collect yet.");
-        if (!await hand.Click(ready[0].Icon.GetClientRect(), holdControl: true)) return Stop();
-        int before = ready.Count;
-        if (!await hand.Until(() => window.Ready().Count < before)) return Stop("It's still there. Is your inventory full?");
-        say($"Collected {ready[0].What}." + (before > 1 ? $" {before - 1} more ready." : ""));
-        return true;
+        int taken = 0;
+        while (window.Ready() is { Count: > 0 } ready)
+        {
+            if (taken >= MostCollects) break;
+            if (!await hand.Settle(() => window.Ready().FirstOrDefault().Icon?.GetClientRect() ?? default)) return Stop();
+            ready = window.Ready(); // the list moves up after each one
+            if (ready.Count == 0) break;
+            int before = ready.Count;
+            if (!await hand.Click(ready[0].Icon.GetClientRect(), holdControl: true)) return Stop();
+            if (!await hand.Until(() => window.Ready().Count < before)) return Stop($"Collected {taken}. {ready[0].What} is still there. Is your inventory full?");
+            taken++;
+            note($"collected {ready[0].What}.");
+        }
+        say(taken == 0 ? "Nothing is ready to collect yet." : $"Collected {taken} order{(taken == 1 ? "" : "s")}.");
+        return taken > 0;
     }
+
+    /// <summary>Opens your stash when it's closed, by clicking its name in the hideout or town.</summary>
+    public async SyncTask<bool> OpenStash()
+    {
+        if (window.StashOpen) return true;
+        if (window.StashLabel() is not { } label) return Stop("I can't see your stash, or the window is covering it. Open it, then click SELL ONE.");
+        if (!await hand.Click(label)) return Stop();
+        return await hand.Until(() => window.StashOpen && window.TabLoaded, StashTimeoutMs) || Stop("Your stash didn't open. Open it, then click SELL ONE.");
+    }
+
+    /// <summary>Goes to the stash tab beside this one. False when there isn't one.</summary>
+    public async SyncTask<bool> TurnTab(bool right)
+    {
+        int from = window.TabIndex;
+        bool Moved() => window.TabIndex != from;
+        hand.Arrow(right);
+        if (!await hand.Until(Moved, TabTimeoutMs))
+        {
+            if (hand.Stopped) return false;
+            // The arrow keys do nothing while a number box is being edited. Ctrl and the wheel still turn the tabs
+            hand.MoveTo(window.StashArea);
+            if (!await hand.ControlScroll(down: right) || !await hand.Until(Moved, TabTimeoutMs)) return false;
+        }
+        await hand.Until(() => window.TabLoaded, OffersTimeoutMs);
+        return !hand.Stopped;
+    }
+
+    /// <summary>Puts a currency in the I Want box.</summary>
+    public async SyncTask<bool> Want(string currency) => await Choose(have: false, currency);
 
     private bool Stop(string why = "Stopped.") { say(why); return false; }
 }

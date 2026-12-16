@@ -11,7 +11,7 @@ namespace ExchangeHelper;
 public class Hand(GameController game, Func<int> pauseMs)
 {
     private const int LeftDown = 0x02, LeftUp = 0x04, RightDown = 0x08, RightUp = 0x10, Wheel = 0x0800, WheelStep = 120, KeyUp = 0x02;
-    private const byte Control = 0xA2, End = 0x23, Backspace = 0x08, Digit0 = 0x30;
+    private const byte Control = 0xA2, End = 0x23, Backspace = 0x08, Digit0 = 0x30, LeftArrow = 0x25, RightArrow = 0x27;
     private const int MostDigits = 9;
 
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
@@ -109,6 +109,18 @@ public class Hand(GameController game, Func<int> pauseMs)
         mouse_event(Wheel, 0, 0, down ? -WheelStep : WheelStep, 0);
         return await Pause(pauseMs());
     }
+
+    public async SyncTask<bool> ControlScroll(bool down)
+    {
+        keybd_event(Control, 0, 0, 0);
+        await Pause(pauseMs());
+        mouse_event(Wheel, 0, 0, down ? -WheelStep : WheelStep, 0);
+        await Pause(pauseMs());
+        keybd_event(Control, 0, KeyUp, 0);
+        return !Stopped;
+    }
+
+    public void Arrow(bool right) => Press(right ? RightArrow : LeftArrow);
 
     /// <summary>Replaces the number in a box.</summary>
     public async SyncTask<bool> Type(RectangleF box, int number)

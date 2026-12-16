@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Linq;
 using ExileCore2;
 using ExileCore2.PoEMemory;
+using ExileCore2.PoEMemory.Components;
+using ExileCore2.PoEMemory.Elements;
 using ExileCore2.PoEMemory.Elements.Village;
 using ExileCore2.PoEMemory.MemoryObjects;
 using RectangleF = ExileCore2.Shared.RectangleF;
@@ -83,6 +85,34 @@ public class ExchangeWindow(GameController game)
 
     // These sellers have listed the item you're selling, so the count is turned into what they're asking for
     public List<Offer> Sellers() => (Panel?.OfferedItemStock ?? []).Select(s => new Offer(s.Give, s.Get, s.Get > 0 ? (long)Math.Ceiling(s.ListedCount * (double)s.Give / s.Get) : 0)).ToList();
+
+    private StashElement Stash => game.IngameState.IngameUi.StashElement is { IsVisible: true } s ? s : null;
+    public bool StashOpen => Stash != null;
+    public int TabIndex => Stash?.IndexVisibleStash ?? -1;
+    public int TabCount => (int)(Stash?.TotalStashes ?? 0);
+    public bool TabLoaded => Stash?.VisibleStash?.VisibleInventoryItems != null;
+    public RectangleF StashArea => Stash?.GetClientRect() ?? default;
+
+    /// <summary>The name over your stash, when it can be clicked: on the screen and not behind a window.</summary>
+    public RectangleF? StashLabel()
+    {
+        var ui = game.IngameState.IngameUi;
+        var screen = game.Window.GetWindowRectangleTimeCache;
+        var covered = new[] { Panel as Element, ui.OpenLeftPanel, ui.OpenRightPanel }.Where(e => e is { IsVisible: true }).Select(e => e.GetClientRect()).ToList();
+        foreach (var label in ui.ItemsOnGroundLabelsVisible ?? [])
+        {
+            if (label.ItemOnGround?.Path is not { } path || !path.Contains("Stash", StringComparison.Ordinal) || path.Contains("Guild", StringComparison.Ordinal)) continue;
+            if (label.Label?.GetClientRect() is not { Width: > 0 } spot) continue;
+            var at = spot.Center;
+            if (at.X > 0 && at.Y > 0 && at.X < screen.Width && at.Y < screen.Height && !covered.Any(c => c.Contains(at))) return spot;
+        }
+        return null;
+    }
+
+    /// <summary>How many of an item are in the stash tab that's open.</summary>
+    public int InOpenTab(string item) => game.IngameState.IngameUi.StashElement is not { IsVisible: true } stash ? 0
+        : stash.VisibleStash?.VisibleInventoryItems?.Where(i => i.Item is { } entity && game.Files.BaseItemTypes.Translate(entity.Path)?.BaseName == item)
+            .Sum(i => i.Item.TryGetComponent<Stack>(out var stack) ? stack.Size : 1) ?? 0;
 
     /// <summary>Changes whenever the offers on show change.</summary>
     public string OffersShown() => string.Join(";", Buyers().Concat(Sellers()));

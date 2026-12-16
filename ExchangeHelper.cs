@@ -6,12 +6,14 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 using ExileCore2;
+using ExileCore2.PoEMemory;
 using ExileCore2.PoEMemory.Models;
 using ExileCore2.Shared;
 using ExileCore2.Shared.Nodes;
 using Hexa.NET.ImGui;
 using Newtonsoft.Json;
 using RectangleF = ExileCore2.Shared.RectangleF;
+using Squares = System.Collections.Generic.List<(ExileCore2.PoEMemory.Element Square, string Name, int Count, double Value, double Lost, string Why)>;
 using Vector2 = System.Numerics.Vector2;
 
 namespace ExchangeHelper;
@@ -25,7 +27,8 @@ public class OwnedRecord
 /// <summary>Buttons beside the currency exchange. One click does one task, and sells one item at most.</summary>
 public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
 {
-    private const string RecordFile = "owned.json", AdviceBridge = "EndgameHelper.GetStackAdvice", GreenBridge = "NinjaPrice.GetSellNow", KeptBridge = "NinjaPrice.GetShareKept";
+    private const string RecordFile = "owned.json", AdviceBridge = "EndgameHelper.GetStackAdvice", GreenBridge = "NinjaPrice.GetSellNow", KeptBridge = "NinjaPrice.GetShareKept", SquaresBridge = "NinjaPrice.GetStashSquares", DayBridge = "NinjaPrice.GetLeagueDay";
+    private const int SquaresTimeoutMs = 1200;
     private const float Gap = 8f, Pad = 10f;
     private static readonly string[] Icons = ["one", "two", "collect", "skip"];
     private static readonly string[] KeepByDefault = ["Mirror of Kalandra", "Divine Orb", "Chaos Orb"];
@@ -36,6 +39,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
     private record Button(string Icon, string Name, int Size, Color Color, string[] Tip, Func<SyncTask<bool>> Run);
 
     private readonly HashSet<string> _skipped = [];
+    private readonly HashSet<string> _refused = []; // no good price for these in what you want right now
     private readonly HashSet<long> _knownOrders = [];
     private ExchangeWindow _window;
     private Hand _hand;
@@ -45,7 +49,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
     private List<Sale> _sales = [];
     private SyncTask<bool> _running;
     private DateTime _refreshAt, _errorAt;
-    private string _message = "", _chosen, _adding = "";
+    private string _message = "", _chosen, _refusedFor, _adding = "";
     private bool _wasDown, _ordersSeen, _waiting, _outlookKnown;
     private Dictionary<string, double> _kept = [];
 
@@ -119,6 +123,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         var owned = _window.Owned();
         if (owned.Count > 0) Save(owned);
         TakeOffNewOrders();
+        if (Settings.SellFromStash) { ListSquares(); return; }
 
         var green = GameController.PluginBridge.GetMethod<Func<string, int, string>>(GreenBridge);
         var advice = Settings.AlsoUseOrSell ? GameController.PluginBridge.GetMethod<Func<string, int, string>>(AdviceBridge) : null;
@@ -133,7 +138,28 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
             if (green(item, spare).Split('|', 3) is { Length: 3 } g) sales.Add(new Sale(item, spare, Number(g[0]), Number(g[1]), g[2] + "."));
             else if (advice?.Invoke(item, spare).Split('|', 4) is { Length: 4 } a && a[0] == "Sell") sales.Add(new Sale(item, spare, Number(a[2]), 0, a[3]));
         }
-        _sales = SaleMath.Order(sales);
+        _sales = SaleMath.Order(sales.Where(sale => WorthSelling(sale.Worth)));
+    }
+
+    private Squares GreenSquares() => GameController.PluginBridge.GetMethod<Func<Squares>>(SquaresBridge)?.Invoke();
+
+    private string Wanted => _window.Panel?.WantedItemType?.BaseName;
+
+    // The same squares NinjaPricer draws, so what you see is what gets sold
+    private void ListSquares()
+    {
+        // A different currency or tab is a fresh start, so old refusals and messages go
+        var now = $"{Wanted}|{GameController.IngameState.IngameUi.StashElement?.IndexVisibleStash}";
+        if (now != _refusedFor && _running == null) { _refused.Clear(); _refusedFor = now; _message = ""; }
+        var squares = GreenSquares();
+        _waiting = squares == null;
+        _sales = SaleMath.Order((squares ?? []).GroupBy(s => s.Name)
+            .Where(g => g.Key != Wanted && !Settings.NeverSell.Contains(g.Key))
+            .Select(g => (Stack: g.First(), Count: g.Sum(s => s.Count), Value: g.Sum(s => s.Value)))
+            .Select(g => (g.Stack, g.Value, g.Count, Spare: Spare(g.Stack.Name, g.Count)))
+            .Where(g => g.Spare > 0)
+            .Select(g => new Sale(g.Stack.Name, g.Spare, g.Value * g.Spare / g.Count, g.Stack.Lost, g.Stack.Why + "."))
+            .Where(sale => WorthSelling(sale.Worth)));
     }
 
     // How many can be sold after leaving what you want to keep
@@ -164,7 +190,100 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         _ordersSeen = true;
     }
 
-    private Sale Next => _sales.FirstOrDefault(s => s.Item == _chosen) ?? _sales.FirstOrDefault(s => !_skipped.Contains(s.Item));
+    private Sale Next => _sales.FirstOrDefault(s => s.Item == _chosen) ?? _sales.FirstOrDefault(s => !_skipped.Contains(s.Item) && !_refused.Contains(s.Item));
+
+    private bool WorthSelling(double worth) => worth >= Smallest;
+
+    // Day 0 means NinjaPricer doesn't know the day yet
+    private double Smallest
+    {
+        get
+        {
+            int day = GameController.PluginBridge.GetMethod<Func<int>>(DayBridge)?.Invoke() ?? 0;
+            return day == 0 || day > Settings.SmallestSaleAfterDay ? Settings.SmallestSale.Value : 0;
+        }
+    }
+
+    // One click, one sale. This takes the green squares from the stash tab that's open, then from your other tabs.
+    // A square that can't be sold for a fair price is passed over, so the click still ends in a sale if there's one to make
+    private async SyncTask<bool> SellFromStash()
+    {
+        if (!await _tasks.WaitForRelease()) return false;
+        if (_window.Picker != null && !await _tasks.CloseList()) return false;
+        if (!_window.StashOpen)
+        {
+            if (!Settings.OpenStash) { Say("Open your stash first."); return false; }
+            Say("Opening your stash. If the exchange closes, open it and click SELL ONE again.");
+            if (!await _tasks.OpenStash()) return false;
+        }
+        if (Wanted == null)
+        {
+            if (!Settings.ChooseWant) { Say("Choose what you want in I WANT first."); return false; }
+            if (!await _tasks.Want(Currencies.Length == 1 ? Currencies[0] : "Exalted Orb")) return false;
+        }
+        if (Wanted is not { } currency) return false;
+        double each = InExalts(currency);
+        if (each <= 0) { Say($"NinjaPricer has no price for {currency}, so I can't check the sale."); return false; }
+
+        var seen = new HashSet<int>();
+        bool right = true;
+        string reason = "";
+        while (true)
+        {
+            seen.Add(_window.TabIndex);
+            await _hand.Until(() => GreenSquares() is { Count: > 0 }, SquaresTimeoutMs); // NinjaPricer needs a moment to price a tab
+            if (_hand.Stopped) { Say("Stopped."); return false; }
+            Refresh();
+            while (Next is { } sale)
+            {
+                bool Accept(string _, int count) => SaleMath.Accept(sale, count * each, 0, new Limits(Settings.LowestPrice.Value / 100d, 0, false));
+                if (!await _tasks.PickFromStash(sale.Item, () => Find(sale.Item)))
+                {
+                    if (!_hand.Stopped) Refuse(sale.Item);
+                    return false; // never carry on clicking the stash after something unexpected
+                }
+                if (Wanted != currency) { Say("I Want changed, so I stopped."); return false; }
+                reason = _tasks.WhyNot(sale.Count, Price, Accept);
+                if (reason == null) return await _tasks.Fill(sale.Count, Price, Settings.PlaceOrder, Accept);
+                LogMessage($"ExchangeHelper: passed over {sale.Item}: {reason}.");
+                Refuse(sale.Item);
+            }
+            if (!Settings.NextTab || _waiting || seen.Count >= _window.TabCount) break;
+            // To the right first, then back past the start for the tabs on the left
+            bool turned = false;
+            for (int i = 0; i < _window.TabCount && !turned; i++)
+            {
+                if (!await _tasks.TurnTab(right))
+                {
+                    if (_hand.Stopped) { Say("Stopped."); return false; }
+                    if (!right) break;
+                    right = false;
+                    continue;
+                }
+                turned = !seen.Contains(_window.TabIndex);
+            }
+            if (!turned) break;
+            _refused.Clear();
+        }
+        _refused.Clear(); // the next click looks at them again
+        Say(_waiting ? "Waiting for NinjaPricer. Its green squares decide what to sell."
+            : seen.Count > 1 ? $"Nothing left to sell in {seen.Count} tabs{(Smallest > 0 ? $" for {Smallest:0.#} ex or more" : "")}."
+            : reason is { Length: > 0 } ? $"Nothing sold: {reason}."
+            : "Nothing to sell in this tab.");
+        return false;
+    }
+
+    private (RectangleF Where, int Count)? Find(string item)
+    {
+        var squares = GreenSquares()?.Where(s => s.Name == item).ToList();
+        return squares is { Count: > 0 } ? (squares[0].Square.GetClientRect(), squares.Sum(s => s.Count)) : null;
+    }
+
+    private void Refuse(string item)
+    {
+        _refused.Add(item);
+        if (_chosen == item) _chosen = null;
+    }
 
     // Reads what you own first, so the list is right however much you've looted or used since last time
     private async SyncTask<bool> SellOne()
@@ -195,8 +314,9 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
     {
         var item = _window.Panel?.OfferedItemType?.BaseName;
         if (item == null) { _message = "Pick an item first."; return null; }
-        int owned = _owned.Items.GetValueOrDefault(item), spare = Spare(item, owned);
-        if (owned <= 0) { _message = $"I don't know how many {item} you own. Click SELL ONE instead."; return null; }
+        int inTab = Settings.SellFromStash ? _window.InOpenTab(item) : 0;
+        int owned = inTab > 0 ? inTab : _owned.Items.GetValueOrDefault(item), spare = Spare(item, owned);
+        if (owned <= 0) { _message = $"I don't know how many {item} you own. Open the stash tab it's in."; return null; }
         if (spare <= 0) { _message = $"You're keeping all {owned} {item}. Change that at the bottom of the settings."; return null; }
         return _tasks.Fill(spare, Price);
     }
@@ -237,9 +357,9 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         string price = Settings.WaitForBetterPrice ? "Matches the cheapest other seller." : "Uses a price that should sell straight away.";
         return
         [
-            new("one", "SELL ONE", Settings.SellButtonSize, Settings.SellButtonColor, ["SELL ONE", "Checks what you own, picks the best thing to sell", Next is { } n ? $"(looks like {n.Item}) and fills in the amounts." : "and fills in the amounts.", price, Currencies.Length > 1 ? "Gets you Divines, Chaos or Exalts, whichever is best." : $"Gets you {Currencies[0]}s.", Settings.PlaceOrder ? "Then it places the order." : "Then you press PLACE ORDER yourself."], SellOne),
+            new("one", "SELL ONE", Settings.SellButtonSize, Settings.SellButtonColor, Settings.SellFromStash ? ["SELL ONE", "Sells one green square. Opens your stash and", "looks through your tabs when it has to.", Next is { } s ? $"Next: {s.Count} {s.Item}." : "Nothing to sell in this tab.", price, Settings.PlaceOrder ? "Then it places the order." : "Then you press PLACE ORDER yourself."] : ["SELL ONE", "Checks what you own, picks the best thing to sell", Next is { } n ? $"(looks like {n.Item}) and fills in the amounts." : "and fills in the amounts.", price, Currencies.Length > 1 ? "Gets you Divines, Chaos or Exalts, whichever is best." : $"Gets you {Currencies[0]}s.", Settings.PlaceOrder ? "Then it places the order." : "Then you press PLACE ORDER yourself."], Settings.SellFromStash ? SellFromStash : SellOne),
             new("two", "FILL", Settings.FillButtonSize, Settings.FillButtonColor, ["FILL AGAIN", "For an item you picked yourself, or to", "update the amounts for the latest price."], FillAmounts),
-            new("collect", ready > 0 ? $"COLLECT {ready}" : "COLLECT", Settings.CollectButtonSize, Settings.CollectButtonColor, ["COLLECT", "Takes the items from one finished order.", ready > 0 ? $"{ready} ready. Click once for each." : "Nothing is ready yet."], () => _tasks.Collect()),
+            new("collect", ready > 0 ? $"COLLECT {ready}" : "COLLECT", Settings.CollectButtonSize, Settings.CollectButtonColor, ["COLLECT", "Takes the items from every finished order,", "one after the other.", ready > 0 ? $"{ready} ready." : "Nothing is ready yet."], () => _tasks.CollectAll()),
             new("skip", "SKIP", Settings.SkipButtonSize, Settings.SkipButtonColor, ["SKIP", "Leaves this item and goes to the next one."], Skip)
         ];
     }
@@ -311,7 +431,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         DrawLines(new Vector2(corner.X, messageTop - Gap - BoxHeight(Settings.ListSize, rows.Count)), Settings.ListSize, lines, mouse, true, out int hovered);
         if (hovered < 0) return;
         var sale = rows[hovered];
-        if (clicked) { _chosen = sale.Item; _skipped.Remove(sale.Item); _message = $"{sale.Item} is next. Click SELL ONE."; }
+        if (clicked) { _chosen = sale.Item; _skipped.Remove(sale.Item); _refused.Remove(sale.Item); _message = $"{sale.Item} is next. Click SELL ONE."; }
         DrawTip(mouse.X, mouse.Y, Settings.TextColor, [sale.Item, sale.Why, "Click to sell this one next."], above: true);
     }
 
@@ -323,8 +443,10 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
 
     private string Message() =>
         _message != "" ? _message
-        : _owned.Items.Count == 0 ? "Click SELL ONE to start."
-        : Next is { } next ? $"Next: {next.Count} {next.Item}, about {next.Worth:0.#} ex" : "Nothing with a green square to sell.";
+        : Settings.SellFromStash && _waiting ? "Waiting for NinjaPricer. Its green squares decide what to sell."
+        : Settings.SellFromStash && Wanted == null ? Settings.ChooseWant ? "Click SELL ONE to start." : "Choose I WANT first, then click SELL ONE."
+        : !Settings.SellFromStash && _owned.Items.Count == 0 ? "Click SELL ONE to start."
+        : Next is { } next ? $"Next: {next.Count} {next.Item}, about {next.Worth:0.#} ex" : Settings.SellFromStash ? "No green squares to sell in this tab." : "Nothing with a green square to sell.";
 
     // Returns the bottom of the box. hovered is the line under the mouse, or -1
     private float DrawLines(Vector2 at, RangeNode<float> pixels, List<(string Text, ColorNode Color)> lines, Vector2 mouse, bool highlight, out int hovered)
