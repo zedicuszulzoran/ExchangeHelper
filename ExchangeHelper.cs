@@ -179,7 +179,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
             if (!_hand.Stopped) await _tasks.CloseList(); // the open list hides the buttons and the message
             return false;
         }
-        var why = _waiting ? "Waiting for NinjaPricer. Its green boxes decide what to sell." : _sales.Count > 0 ? "You skipped everything on the list. Click SKIP to start again." : "Nothing you own has a green square right now.";
+        var why = _waiting ? "Waiting for NinjaPricer. Its green boxes decide what to sell." : _sales.Count > 0 ? "You skipped everything on the list. Click SKIP to start again." : "Nothing to sell. Items you never sell or always keep are left alone, even with a green square.";
         await _tasks.CloseList();
         Say(why);
         return false;
