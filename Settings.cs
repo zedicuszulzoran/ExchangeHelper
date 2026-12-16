@@ -10,10 +10,22 @@ public class ExchangeHelperSettings : ISettings
 {
     public ToggleNode Enable { get; set; } = new(true);
 
-    public const string BestValue = "Best of Exalted or Chaos";
+    public const string BestValue = "Best of Divine, Chaos or Exalted";
 
-    [Menu("Get Paid In", "Best of Exalted or Chaos: checks the live offers in both for each item, and uses the one that pays more")]
+    [Menu("Get Paid In", "Best of Divine, Chaos or Exalted: uses the one that should be worth the most soon for each item")]
     public ListNode GetPaidIn { get; set; } = new() { Value = BestValue, Values = [BestValue, "Exalted Orb", "Chaos Orb", "Divine Orb"] };
+
+    [Menu("Press Place Order", "On: SELL ONE places the order too, one for each click. Off: it fills in the amounts and you press it")]
+    public ToggleNode PlaceOrder { get; set; } = new(true);
+
+    [Menu("Lowest Price To Accept (%)", "Won't sell when the offers are below this much of NinjaPricer's price")]
+    public RangeNode<int> LowestPrice { get; set; } = new(70, 0, 100);
+
+    [Menu("Allow For Currency Price Changes", "On: uses past leagues to choose the currency that should hold its value best. Off: only looks at what each one is worth today")]
+    public ToggleNode LookAhead { get; set; } = new(true);
+
+    [Menu("Smallest Gain Worth Selling For (%)", "Skips an item unless selling should leave you at least this much better off than keeping it. 0 only skips sales that lose out")]
+    public RangeNode<int> SmallestGain { get; set; } = new(0, 0, 100);
 
     [Menu("Wait For A Better Price", "Off: sells straight away at what buyers pay now. On: matches the cheapest other seller, which can take a while")]
     public ToggleNode WaitForBetterPrice { get; set; } = new(false);
@@ -21,7 +33,7 @@ public class ExchangeHelperSettings : ISettings
     [Menu("Also List EndgameHelper Use Or Sell Items", "Off: only lists items with a green box in NinjaPricer, which are likely to lose value soon")]
     public ToggleNode AlsoUseOrSell { get; set; } = new(false);
 
-    [Menu("Keep This Many Of Each", "Never offers your last few of an item")]
+    [Menu("Keep This Many Of Each", "Never sells your last few of any item. Set a bigger number for single items at the bottom")]
     public RangeNode<int> KeepBack { get; set; } = new(0, 0, 100);
 
     [Menu("Pause Between Clicks", "In milliseconds. Raise it if the game misses clicks")]
@@ -58,4 +70,10 @@ public class ExchangeHelperSettings : ISettings
 
     // Edited at the bottom of the settings. Null until the first run, so removing an item sticks
     [IgnoreMenu] public List<string> NeverSell { get; set; }
+
+    // How many of an item to keep, by name. Edited at the bottom of the settings. Null until the first run
+    [IgnoreMenu] public Dictionary<string, int> KeepAtLeast { get; set; }
+
+    // Which changes to saved settings have been made, so each happens only once
+    [IgnoreMenu] public int Revision { get; set; }
 }

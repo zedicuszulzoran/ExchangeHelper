@@ -22,13 +22,15 @@ public class OwnedRecord
     public Dictionary<string, int> Items = [];
 }
 
-/// <summary>Buttons beside the currency exchange. One click does one task, and the player places every order.</summary>
+/// <summary>Buttons beside the currency exchange. One click does one task, and sells one item at most.</summary>
 public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
 {
-    private const string RecordFile = "owned.json", AdviceBridge = "EndgameHelper.GetStackAdvice", GreenBridge = "NinjaPrice.GetSellNow";
+    private const string RecordFile = "owned.json", AdviceBridge = "EndgameHelper.GetStackAdvice", GreenBridge = "NinjaPrice.GetSellNow", KeptBridge = "NinjaPrice.GetShareKept";
     private const float Gap = 8f, Pad = 10f;
     private static readonly string[] Icons = ["one", "two", "collect", "skip"];
-    private static readonly string[] KeepByDefault = ["Mirror of Kalandra", "Divine Orb", "Exalted Orb", "Chaos Orb"];
+    private static readonly string[] KeepByDefault = ["Mirror of Kalandra", "Divine Orb", "Chaos Orb"];
+    private static readonly Dictionary<string, int> KeepAtLeastByDefault = new() { ["Orb of Alchemy"] = 20 };
+    private static readonly string[] PayWith = ["Divine Orb", "Chaos Orb", "Exalted Orb"];
     private static readonly TimeSpan RefreshEvery = TimeSpan.FromSeconds(1);
 
     private record Button(string Icon, string Name, int Size, Color Color, string[] Tip, Func<SyncTask<bool>> Run);
@@ -44,12 +46,15 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
     private SyncTask<bool> _running;
     private DateTime _refreshAt, _errorAt;
     private string _message = "", _chosen, _adding = "";
-    private bool _wasDown, _ordersSeen, _waiting;
+    private bool _wasDown, _ordersSeen, _waiting, _outlookKnown;
+    private Dictionary<string, double> _kept = [];
 
     public override bool Initialise()
     {
         Directory.CreateDirectory(ConfigDirectory);
         Settings.NeverSell ??= [.. KeepByDefault];
+        Settings.KeepAtLeast ??= new(KeepAtLeastByDefault);
+        UpdateSettings();
         foreach (var icon in Icons) LoadIcon(icon);
         _window = new ExchangeWindow(GameController);
         _hand = new Hand(GameController, () => Settings.Pause.Value);
@@ -62,6 +67,15 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         }
         catch (Exception e) { LogError($"ExchangeHelper: couldn't read your item record: {e.Message}"); }
         return true;
+    }
+
+    // Revision 1: Exalted Orbs can be sold, and Divine Orbs joined the currencies to choose from
+    private void UpdateSettings()
+    {
+        if (Settings.Revision >= 1) return;
+        Settings.NeverSell.Remove("Exalted Orb");
+        if (Settings.GetPaidIn.Value == "Best of Exalted or Chaos") Settings.GetPaidIn.Value = ExchangeHelperSettings.BestValue;
+        Settings.Revision = 1;
     }
 
     // The pictures are built into the dll, because ExileCore2 runs plugins from Plugins\Temp without loose files
@@ -110,16 +124,20 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         var advice = Settings.AlsoUseOrSell ? GameController.PluginBridge.GetMethod<Func<string, int, string>>(AdviceBridge) : null;
         if (green == null) { _sales = []; _message = "Waiting for NinjaPricer. Its green boxes decide what to sell."; _waiting = true; return; }
         if (_waiting) { _waiting = false; _message = ""; }
+        (_kept, _outlookKnown) = SaleMath.Outlook(PayWith, Settings.LookAhead ? GameController.PluginBridge.GetMethod<Func<string, double>>(KeptBridge) : null);
         var sales = new List<Sale>();
         foreach (var (item, count) in _owned.Items)
         {
-            int spare = count - Settings.KeepBack.Value;
+            int spare = Spare(item, count);
             if (spare <= 0 || (Currencies.Length == 1 && item == Currencies[0]) || Settings.NeverSell.Contains(item)) continue;
             if (green(item, spare).Split('|', 3) is { Length: 3 } g) sales.Add(new Sale(item, spare, Number(g[0]), Number(g[1]), g[2] + "."));
             else if (advice?.Invoke(item, spare).Split('|', 4) is { Length: 4 } a && a[0] == "Sell") sales.Add(new Sale(item, spare, Number(a[2]), 0, a[3]));
         }
         _sales = SaleMath.Order(sales);
     }
+
+    // How many can be sold after leaving what you want to keep
+    private int Spare(string item, int count) => count - Math.Max(Settings.KeepBack.Value, Settings.KeepAtLeast.GetValueOrDefault(item));
 
     private static double Number(string text) => double.Parse(text, CultureInfo.InvariantCulture);
 
@@ -157,6 +175,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         if (Next is { } next)
         {
             if (await PickAndFill(next)) return true;
+            if (_tasks.NotWorthIt) { _skipped.Add(next.Item); _chosen = null; }
             if (!_hand.Stopped) await _tasks.CloseList(); // the open list hides the buttons and the message
             return false;
         }
@@ -176,8 +195,9 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
     {
         var item = _window.Panel?.OfferedItemType?.BaseName;
         if (item == null) { _message = "Pick an item first."; return null; }
-        int spare = _owned.Items.GetValueOrDefault(item) - Settings.KeepBack.Value;
-        if (spare <= 0) { _message = $"I don't know how many {item} you own. Click SELL ONE instead."; return null; }
+        int owned = _owned.Items.GetValueOrDefault(item), spare = Spare(item, owned);
+        if (owned <= 0) { _message = $"I don't know how many {item} you own. Click SELL ONE instead."; return null; }
+        if (spare <= 0) { _message = $"You're keeping all {owned} {item}. Change that at the bottom of the settings."; return null; }
         return _tasks.Fill(spare, Price);
     }
 
@@ -190,13 +210,15 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         return null;
     }
 
-    private string[] Currencies => Settings.GetPaidIn.Value == ExchangeHelperSettings.BestValue ? ["Exalted Orb", "Chaos Orb"] : [Settings.GetPaidIn.Value];
+    private string[] Currencies => Settings.GetPaidIn.Value == ExchangeHelperSettings.BestValue ? PayWith : [Settings.GetPaidIn.Value];
 
     private async SyncTask<bool> PickAndFill(Sale sale)
     {
-        var currencies = Currencies.Where(c => c != sale.Item).ToArray();
-        bool picked = currencies.Length > 1 ? await _tasks.PickBest(sale.Item, currencies, sale.Count, Price, InExalts) : await _tasks.Pick(sale.Item, currencies[0]);
-        return picked && await _tasks.Fill(sale.Count, Price);
+        var limits = new Limits(Settings.LowestPrice.Value / 100d, Settings.SmallestGain.Value / 100d, Currencies.Length > 1 && _outlookKnown);
+        double Kept(string currency) => _kept.GetValueOrDefault(currency, 1);
+        bool Accept(string currency, int count) => SaleMath.Accept(sale, count * InExalts(currency), count * InExalts(currency) * Kept(currency), limits);
+        var currencies = SaleMath.Rank(sale, Currencies.Where(c => c != sale.Item), InExalts, Kept, limits);
+        return await _tasks.PickFirst(sale.Item, currencies, sale.Count, Price, Accept) && await _tasks.Fill(sale.Count, Price, Settings.PlaceOrder, Accept);
     }
 
     // 0 when NinjaPricer doesn't know
@@ -215,7 +237,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         string price = Settings.WaitForBetterPrice ? "Matches the cheapest other seller." : "Uses a price that should sell straight away.";
         return
         [
-            new("one", "SELL ONE", Settings.SellButtonSize, Settings.SellButtonColor, ["SELL ONE", "Checks what you own, picks the best thing to sell", Next is { } n ? $"(looks like {n.Item}) and fills in the amounts." : "and fills in the amounts.", price, Currencies.Length > 1 ? "Checks Exalts and Chaos, and uses the better one." : $"Gets you {Currencies[0]}s.", "Then you press PLACE ORDER yourself."], SellOne),
+            new("one", "SELL ONE", Settings.SellButtonSize, Settings.SellButtonColor, ["SELL ONE", "Checks what you own, picks the best thing to sell", Next is { } n ? $"(looks like {n.Item}) and fills in the amounts." : "and fills in the amounts.", price, Currencies.Length > 1 ? "Gets you Divines, Chaos or Exalts, whichever is best." : $"Gets you {Currencies[0]}s.", Settings.PlaceOrder ? "Then it places the order." : "Then you press PLACE ORDER yourself."], SellOne),
             new("two", "FILL", Settings.FillButtonSize, Settings.FillButtonColor, ["FILL AGAIN", "For an item you picked yourself, or to", "update the amounts for the latest price."], FillAmounts),
             new("collect", ready > 0 ? $"COLLECT {ready}" : "COLLECT", Settings.CollectButtonSize, Settings.CollectButtonColor, ["COLLECT", "Takes the items from one finished order.", ready > 0 ? $"{ready} ready. Click once for each." : "Nothing is ready yet."], () => _tasks.Collect()),
             new("skip", "SKIP", Settings.SkipButtonSize, Settings.SkipButtonColor, ["SKIP", "Leaves this item and goes to the next one."], Skip)
@@ -349,6 +371,22 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         {
             foreach (var item in _owned.Items.Keys.Except(Settings.NeverSell).Order())
                 if (ImGui.Selectable(item)) Settings.NeverSell.Add(item);
+            ImGui.EndCombo();
+        }
+        ImGui.Separator();
+        ImGui.Text("Always keep at least this many:");
+        foreach (var (item, least) in Settings.KeepAtLeast.ToList())
+        {
+            if (ImGui.Button($"Remove##keep{item}")) { Settings.KeepAtLeast.Remove(item); continue; }
+            ImGui.SameLine();
+            ImGui.SetNextItemWidth(ImGui.GetFontSize() * 8);
+            int keep = least;
+            if (ImGui.InputInt($"{item}##keepcount", ref keep)) Settings.KeepAtLeast[item] = Math.Max(0, keep);
+        }
+        if (ImGui.BeginCombo("Add a minimum for an item you own", _adding))
+        {
+            foreach (var item in _owned.Items.Keys.Except(Settings.KeepAtLeast.Keys).Order())
+                if (ImGui.Selectable(item)) Settings.KeepAtLeast[item] = _owned.Items[item];
             ImGui.EndCombo();
         }
     }

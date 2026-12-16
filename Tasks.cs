@@ -8,7 +8,7 @@ namespace ExchangeHelper;
 
 /// <summary>
 /// The three tasks. Each runs once for one click of its button and then stops.
-/// None of them presses "place order": that's always left to the player.
+/// Only SELL ONE presses "place order", once for each click, and only when the boxes show exactly what was worked out.
 /// </summary>
 public class Tasks(ExchangeWindow window, Hand hand, Action<string> say, Action<string> note, Func<int> tries)
 {
@@ -51,22 +51,29 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say, Action<
         return true;
     }
 
-    /// <summary>Looks at the live offers in each currency and leaves the one that pays the most picked.</summary>
-    public async SyncTask<bool> PickBest(string item, string[] currencies, int owned, PriceMode mode, Func<string, double> unitValue)
+    /// <summary>True when the last PickFirst stopped because no currency pays enough.</summary>
+    public bool NotWorthIt { get; private set; }
+
+    /// <summary>Picks the item and the first currency. Only goes on to the next one when the live offers turn out too low.</summary>
+    /// <param name="accept">Says if this many of a currency is enough.</param>
+    public async SyncTask<bool> PickFirst(string item, IReadOnlyList<string> currencies, int owned, PriceMode mode, Func<string, int, bool> accept)
     {
-        var offers = new List<(string Currency, Amounts Amounts)>();
+        NotWorthIt = false;
         foreach (var currency in currencies)
         {
             if (!await Pick(item, currency))
             {
                 if (hand.Stopped || window.Panel == null) return false;
-                continue; // the other currency can still be used
+                continue; // another currency can still be used
             }
-            offers.Add((currency, SaleMath.Price(owned, window.Buyers(), window.Sellers(), mode)));
+            await hand.Until(() => window.Buyers().Count + window.Sellers().Count > 0);
+            if (hand.Stopped) return Stop();
+            var amounts = SaleMath.Price(owned, window.Buyers(), window.Sellers(), mode);
+            if (amounts != null && accept(currency, amounts.Want)) return true;
+            note($"{currency} doesn't pay enough for {owned} {item}: {amounts?.Want ?? 0}.");
         }
-        var best = SaleMath.BestCurrency(offers, unitValue);
-        if (best == null) return Stop($"I can't get a price for {owned} {item} right now.");
-        return await Pick(item, best);
+        NotWorthIt = true;
+        return Stop($"Skipped {item}. No good price right now. Click SELL ONE for the next.");
     }
 
     // The game sometimes misses a click, so each choice is checked and tried again before giving up
@@ -106,8 +113,9 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say, Action<
         return Stop($"I couldn't scroll to {item}.");
     }
 
-    /// <summary>Types both amounts and leaves the mouse on "place order" for the player to press.</summary>
-    public async SyncTask<bool> Fill(int owned, PriceMode mode)
+    /// <summary>Types both amounts, then leaves the mouse on "place order" or presses it.</summary>
+    /// <param name="accept">Says if this many of a currency is enough. Null when you chose the sale yourself.</param>
+    public async SyncTask<bool> Fill(int owned, PriceMode mode, bool place = false, Func<string, int, bool> accept = null)
     {
         if (!await hand.WaitForRelease()) return Stop();
         var panel = window.Panel;
@@ -117,13 +125,27 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say, Action<
 
         var amounts = SaleMath.Price(owned, window.Buyers(), window.Sellers(), mode);
         if (amounts == null) return Stop($"{owned} {item} isn't enough for one {currency}.");
+        if (accept?.Invoke(currency, amounts.Want) == false) return Stop($"The price for {item} just dropped. Click SELL ONE to try again.");
         if (!await hand.Type(panel.OfferedItemCountInput.GetClientRect(), amounts.Have)) return Stop();
         if (!await hand.Type(panel.WantedItemCountInput.GetClientRect(), amounts.Want)) return Stop();
 
-        bool Right() => Shown(panel.OfferedItemCountInput) == amounts.Have && Shown(panel.WantedItemCountInput) == amounts.Want;
+        bool Right() => panel.OfferedItemType?.BaseName == item && panel.WantedItemType?.BaseName == currency && Shown(panel.OfferedItemCountInput) == amounts.Have && Shown(panel.WantedItemCountInput) == amounts.Want;
         if (!await hand.Until(Right)) return Stop($"The boxes should say {amounts.Have} and {amounts.Want}, but they don't. Don't place it. Click FILL again.");
-        if (window.PlaceOrderButton is { } button) hand.MoveTo(button.GetClientRect());
+        if (window.PlaceOrderButton is not { } button) return Stop("I can't find the Place Order button. Press it yourself.");
+        if (place) return await PlaceOrder(button, Right, $"{amounts.Have} {item} for {amounts.Want} {currency}");
+        hand.MoveTo(button.GetClientRect());
         say($"{amounts.Have} {item} for {amounts.Want} {currency}. Check it, then press PLACE ORDER.");
+        return true;
+    }
+
+    // Pressed once and never again, because a second press could place a second order
+    private async SyncTask<bool> PlaceOrder(Element button, Func<bool> right, string what)
+    {
+        var before = window.Orders.Select(o => o.PlayerOrderId).ToHashSet();
+        if (!right()) return Stop("The boxes changed, so I didn't place it. Click SELL ONE to try again.");
+        if (!await hand.Click(button.GetClientRect())) return Stop();
+        if (!await hand.Until(() => window.Orders.Any(o => !before.Contains(o.PlayerOrderId)))) return Stop("I pressed Place Order, but no new order showed up. Do you have enough gold and a free order slot?");
+        say($"Placed: {what}.");
         return true;
     }
 

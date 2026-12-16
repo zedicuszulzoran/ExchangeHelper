@@ -23,6 +23,11 @@ public record Sale(string Item, int Count, double Worth, double Loss, string Why
     public bool Green => Loss > 0;
 }
 
+/// <param name="LowestPrice">The least to accept, as a share of NinjaPricer's price.</param>
+/// <param name="SmallestGain">How much better off selling must leave you than keeping the item.</param>
+/// <param name="OutlookKnown">Whether past leagues say what the currencies will do. Without that, the gain can't be checked.</param>
+public record Limits(double LowestPrice, double SmallestGain, bool OutlookKnown);
+
 /// <summary>The sums and the order of the list. Knows nothing about the game, so it can be tested on its own.</summary>
 public static class SaleMath
 {
@@ -40,10 +45,34 @@ public static class SaleMath
         return new Amounts(Math.Min(have, (int)Math.Ceiling(want / ratio.Value - 1e-6)), want);
     }
 
-    /// <summary>The currency that pays the most once everything is turned into one value. Null when none of them can be used.</summary>
-    /// <param name="unitValue">What one of a currency is worth, all in the same unit, or 0 when unknown.</param>
-    public static string BestCurrency(IEnumerable<(string Currency, Amounts Amounts)> offers, Func<string, double> unitValue) =>
-        offers.Where(o => o.Amounts != null && unitValue(o.Currency) > 0).OrderByDescending(o => o.Amounts.Want * unitValue(o.Currency)).Select(o => o.Currency).FirstOrDefault();
+    /// <summary>
+    /// The currencies worth asking for, best first, so the right one can be picked straight away without trying them all.
+    /// It goes by NinjaPricer's prices. Orbs can't be split, so a small sale for a dear currency loses the part that's left over.
+    /// </summary>
+    /// <param name="today">What one of a currency is worth now in Exalted Orbs, or 0 when unknown.</param>
+    /// <param name="kept">The share of that it's likely to keep.</param>
+    public static List<string> Rank(Sale sale, IEnumerable<string> currencies, Func<string, double> today, Func<string, double> kept, Limits limits) =>
+        currencies.Where(c => today(c) > 0)
+            .Select(c => (Currency: c, Today: Math.Floor(sale.Worth / today(c) + 1e-6) * today(c), Kept: kept(c)))
+            .Where(c => Accept(sale, c.Today, c.Today * c.Kept, limits))
+            .OrderByDescending(c => c.Today * c.Kept).Select(c => c.Currency).ToList();
+
+    /// <summary>False when the price is far below what the items are worth, or selling is hardly better than keeping them.</summary>
+    /// <param name="today">What you'd be paid, in Exalted Orbs.</param>
+    /// <param name="later">What that should be worth after the days ahead.</param>
+    public static bool Accept(Sale sale, double today, double later, Limits limits) =>
+        today > 0 && today >= sale.Worth * limits.LowestPrice && (!limits.OutlookKnown || !sale.Green || later >= sale.Worth * (1 - sale.Loss) * (1 + limits.SmallestGain));
+
+    /// <summary>
+    /// The share of its value each currency is likely to keep. All 1 when any is unknown (0), because a known one can't be
+    /// compared fairly with an unknown one. Then only today's value counts.
+    /// </summary>
+    public static (Dictionary<string, double> Kept, bool Known) Outlook(IEnumerable<string> currencies, Func<string, double> shareKept)
+    {
+        var kept = currencies.ToDictionary(c => c, c => shareKept?.Invoke(c) ?? 0);
+        bool known = kept.Values.All(k => k > 0);
+        return (known ? kept : kept.ToDictionary(k => k.Key, _ => 1d), known);
+    }
 
     private static double? Cheapest(IReadOnlyList<Offer> sellers) => Real(sellers).Select(o => (double?)o.Ratio).Min();
 
