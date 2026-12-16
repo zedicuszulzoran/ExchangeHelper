@@ -1,0 +1,320 @@
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Reflection;
+using ExileCore2;
+using ExileCore2.PoEMemory.Models;
+using ExileCore2.Shared;
+using ExileCore2.Shared.Nodes;
+using Hexa.NET.ImGui;
+using Newtonsoft.Json;
+using RectangleF = ExileCore2.Shared.RectangleF;
+using Vector2 = System.Numerics.Vector2;
+
+namespace ExchangeHelper;
+
+public class OwnedRecord
+{
+    public DateTime SavedAt;
+    public Dictionary<string, int> Items = [];
+}
+
+/// <summary>Buttons beside the currency exchange. One click does one task, and the player places every order.</summary>
+public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
+{
+    private const string RecordFile = "owned.json", AdviceBridge = "EndgameHelper.GetStackAdvice", GreenBridge = "NinjaPrice.GetSellNow";
+    private const float Gap = 8f, Pad = 10f;
+    private static readonly string[] Icons = ["one", "two", "collect", "skip"];
+    private static readonly string[] KeepByDefault = ["Mirror of Kalandra", "Divine Orb", "Exalted Orb", "Chaos Orb"];
+    private static readonly TimeSpan RefreshEvery = TimeSpan.FromSeconds(1);
+
+    private record Button(string Icon, string Name, int Size, Color Color, string[] Tip, Func<SyncTask<bool>> Run);
+
+    private readonly HashSet<string> _skipped = [];
+    private readonly HashSet<long> _knownOrders = [];
+    private ExchangeWindow _window;
+    private Hand _hand;
+    private Tasks _tasks;
+    private LayoutProbe _probe;
+    private OwnedRecord _owned = new();
+    private List<Sale> _sales = [];
+    private SyncTask<bool> _running;
+    private DateTime _refreshAt, _errorAt;
+    private string _message = "", _chosen, _adding = "";
+    private bool _wasDown, _ordersSeen, _waiting;
+
+    public override bool Initialise()
+    {
+        Directory.CreateDirectory(ConfigDirectory);
+        Settings.NeverSell ??= [.. KeepByDefault];
+        foreach (var icon in Icons) LoadIcon(icon);
+        _window = new ExchangeWindow(GameController);
+        _hand = new Hand(GameController, () => Settings.Pause.Value);
+        _tasks = new Tasks(_window, _hand, text => _message = text);
+        _probe = new LayoutProbe(GameController, ConfigDirectory);
+        try
+        {
+            var path = Path.Combine(ConfigDirectory, RecordFile);
+            if (File.Exists(path)) _owned = JsonConvert.DeserializeObject<OwnedRecord>(File.ReadAllText(path)) ?? new();
+        }
+        catch (Exception e) { LogError($"ExchangeHelper: couldn't read your item record: {e.Message}"); }
+        return true;
+    }
+
+    // The pictures are built into the dll, because ExileCore2 runs plugins from Plugins\Temp without loose files
+    private void LoadIcon(string icon)
+    {
+        using var source = Assembly.GetExecutingAssembly().GetManifestResourceStream(icon + ".png");
+        if (source == null) return;
+        var path = Path.Combine(ConfigDirectory, IconName(icon));
+        using (var file = File.Create(path)) source.CopyTo(file);
+        Graphics.InitImage(IconName(icon), path);
+    }
+
+    private static string IconName(string icon) => $"exchangehelper_{icon}.png";
+
+    public override void Render()
+    {
+        try
+        {
+            if (_window.Panel == null) { _running = null; _wasDown = false; return; }
+            if (Settings.RecordLayout) _probe.Tick();
+            if (DateTime.Now >= _refreshAt) { _refreshAt = DateTime.Now + RefreshEvery; Refresh(); }
+            if (_running != null) TaskUtils.RunOrRestart(ref _running, () => null);
+            if (_window.Picker == null) Draw(); // the game's item list opens over this space
+        }
+        catch (Exception e)
+        {
+            _running = null;
+            if (DateTime.Now < _errorAt) return; // the window can close mid-read, so at most once a minute
+            _errorAt = DateTime.Now.AddMinutes(1);
+            LogError($"ExchangeHelper: {e.Message}");
+        }
+    }
+
+    private void Refresh()
+    {
+        var owned = _window.Owned();
+        if (owned.Count > 0) Save(owned);
+        TakeOffNewOrders();
+
+        var green = GameController.PluginBridge.GetMethod<Func<string, int, string>>(GreenBridge);
+        var advice = Settings.AlsoUseOrSell ? GameController.PluginBridge.GetMethod<Func<string, int, string>>(AdviceBridge) : null;
+        if (green == null) { _sales = []; _message = "Waiting for NinjaPricer. Its green boxes decide what to sell."; _waiting = true; return; }
+        if (_waiting) { _waiting = false; _message = ""; }
+        var sales = new List<Sale>();
+        foreach (var (item, count) in _owned.Items)
+        {
+            int spare = count - Settings.KeepBack.Value;
+            if (spare <= 0 || (Currencies.Length == 1 && item == Currencies[0]) || Settings.NeverSell.Contains(item)) continue;
+            if (green(item, spare).Split('|', 3) is { Length: 3 } g) sales.Add(new Sale(item, spare, Number(g[0]), Number(g[1]), g[2] + "."));
+            else if (advice?.Invoke(item, spare).Split('|', 4) is { Length: 4 } a && a[0] == "Sell") sales.Add(new Sale(item, spare, Number(a[2]), 0, a[3]));
+        }
+        _sales = SaleMath.Order(sales);
+    }
+
+    private static double Number(string text) => double.Parse(text, CultureInfo.InvariantCulture);
+
+    private void Save(Dictionary<string, int> items)
+    {
+        bool same = items.Count == _owned.Items.Count && items.All(i => _owned.Items.GetValueOrDefault(i.Key) == i.Value);
+        _owned = new OwnedRecord { SavedAt = DateTime.Now, Items = items };
+        if (!same) File.WriteAllText(Path.Combine(ConfigDirectory, RecordFile), JsonConvert.SerializeObject(_owned, Formatting.Indented));
+    }
+
+    // What you've put up for sale has left your stash, so it comes off the record straight away
+    private void TakeOffNewOrders()
+    {
+        foreach (var order in _window.Orders)
+        {
+            if (!_knownOrders.Add(order.PlayerOrderId) || !_ordersSeen || order.OfferedItemType?.BaseName is not { } item) continue;
+            if (!_owned.Items.TryGetValue(item, out int count)) continue;
+            var items = new Dictionary<string, int>(_owned.Items);
+            if (count > order.OriginalOfferedItemStackSize) items[item] = count - order.OriginalOfferedItemStackSize; else items.Remove(item);
+            Save(items);
+            _message = $"Order placed for {item}.";
+            if (_chosen == item) _chosen = null;
+        }
+        _ordersSeen = true;
+    }
+
+    private Sale Next => _sales.FirstOrDefault(s => s.Item == _chosen) ?? _sales.FirstOrDefault(s => !_skipped.Contains(s.Item));
+
+    private SyncTask<bool> SellOne()
+    {
+        if (Next is { } next) return PickAndFill(next);
+        _message = _owned.Items.Count == 0 ? "Click I HAVE once, so I can see what you own." : "Nothing left to sell.";
+        return null;
+    }
+
+    private SyncTask<bool> FillAmounts()
+    {
+        var item = _window.Panel?.OfferedItemType?.BaseName;
+        if (item == null) { _message = "Pick an item first."; return null; }
+        int spare = _owned.Items.GetValueOrDefault(item) - Settings.KeepBack.Value;
+        if (spare <= 0) { _message = $"I don't know how many {item} you own. Click I HAVE once."; return null; }
+        return _tasks.Fill(spare, Price);
+    }
+
+    private SyncTask<bool> Skip()
+    {
+        if (Next is not { } next) { _skipped.Clear(); _message = "Back to the top of the list."; return null; }
+        _skipped.Add(next.Item);
+        _chosen = null;
+        _message = $"Skipped {next.Item}.";
+        return null;
+    }
+
+    private string[] Currencies => Settings.GetPaidIn.Value == ExchangeHelperSettings.BestValue ? ["Exalted Orb", "Chaos Orb"] : [Settings.GetPaidIn.Value];
+
+    private async SyncTask<bool> PickAndFill(Sale sale)
+    {
+        var currencies = Currencies.Where(c => c != sale.Item).ToArray();
+        bool picked = currencies.Length > 1 ? await _tasks.PickBest(sale.Item, currencies, sale.Count, Price, InExalts) : await _tasks.Pick(sale.Item, currencies[0]);
+        return picked && await _tasks.Fill(sale.Count, Price);
+    }
+
+    // 0 when NinjaPricer doesn't know
+    private double InExalts(string currency)
+    {
+        if (currency == "Exalted Orb") return 1;
+        var type = GameController.Files.BaseItemTypes.Contents.Values.FirstOrDefault(b => b.BaseName == currency);
+        return type == null ? 0 : GameController.PluginBridge.GetMethod<Func<BaseItemType, double>>("NinjaPrice.GetBaseItemTypeValue")?.Invoke(type) ?? 0;
+    }
+
+    private PriceMode Price => Settings.WaitForBetterPrice ? PriceMode.BetterPrice : PriceMode.SellNow;
+
+    private Button[] Buttons()
+    {
+        int ready = _window.Ready().Count;
+        string price = Settings.WaitForBetterPrice ? "Matches the cheapest other seller." : "Uses a price that should sell straight away.";
+        return
+        [
+            new("one", "SELL ONE", Settings.SellButtonSize, Settings.SellButtonColor, ["SELL ONE", Next is { } n ? $"Picks {n.Item} and fills in the amounts." : "Nothing to sell right now.", price, Currencies.Length > 1 ? "Checks Exalts and Chaos, and uses the better one." : $"Gets you {Currencies[0]}s.", "Then you press PLACE ORDER yourself."], SellOne),
+            new("two", "FILL", Settings.FillButtonSize, Settings.FillButtonColor, ["FILL AGAIN", "For an item you picked yourself, or to", "update the amounts for the latest price."], FillAmounts),
+            new("collect", ready > 0 ? $"COLLECT {ready}" : "COLLECT", Settings.CollectButtonSize, Settings.CollectButtonColor, ["COLLECT", "Takes the items from one finished order.", ready > 0 ? $"{ready} ready. Click once for each." : "Nothing is ready yet."], () => _tasks.Collect()),
+            new("skip", "SKIP", Settings.SkipButtonSize, Settings.SkipButtonColor, ["SKIP", "Leaves this item and goes to the next one."], Skip)
+        ];
+    }
+
+    private RectangleF[] Spots(Button[] buttons)
+    {
+        var panel = _window.Panel.GetClientRect();
+        float x = panel.Right + Pad * 2 + Settings.MoveX, y = panel.Top + Pad + Settings.MoveY;
+        var spots = new RectangleF[buttons.Length];
+        using var _ = TextSize.Use(Graphics, Settings.ButtonNameSize);
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            float column = Math.Max(buttons[i].Size, Graphics.MeasureText(buttons[i].Name).X); // room for the name underneath
+            spots[i] = new RectangleF(x + (column - buttons[i].Size) / 2, y, buttons[i].Size, buttons[i].Size);
+            x += column + Gap * 2;
+        }
+        return spots;
+    }
+
+    private void Draw()
+    {
+        var cursor = System.Windows.Forms.Cursor.Position;
+        var mouse = new Vector2(cursor.X, cursor.Y) - GameController.Window.GetWindowRectangleTimeCache.TopLeft;
+        bool down = System.Windows.Forms.Control.MouseButtons == System.Windows.Forms.MouseButtons.Left;
+        bool clicked = down && !_wasDown && _running == null && GameController.Window.IsForeground() && !ImGui.GetIO().WantCaptureMouse;
+        _wasDown = down;
+
+        var buttons = Buttons();
+        var spots = Spots(buttons);
+        float left = spots.Min(s => s.Left), y = spots.Max(s => s.Bottom) + 4;
+        using (TextSize.Use(Graphics, Settings.ButtonNameSize))
+        {
+            float tall = 0;
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                Graphics.DrawImage(IconName(buttons[i].Icon), spots[i], buttons[i].Color);
+                var size = Graphics.MeasureText(buttons[i].Name);
+                var at = new Vector2(spots[i].Center.X - size.X / 2, y);
+                left = Math.Min(left, at.X);
+                Graphics.DrawBox(new RectangleF(at.X - 3, at.Y, size.X + 6, size.Y), Settings.Background);
+                Graphics.DrawText(buttons[i].Name, at, buttons[i].Color);
+                tall = Math.Max(tall, size.Y);
+            }
+            y += tall + Gap;
+        }
+
+        y = DrawLines(new Vector2(left, y), Settings.MessageSize, [(Message(), Settings.SellNowColor)], mouse, false, out _) + Gap;
+        var rows = _sales.Take(Settings.Rows.Value).ToList();
+        if (rows.Count > 0)
+        {
+            var lines = rows.Select(s => ($"{(s == Next ? "> " : "  ")}{s.Count} {s.Item}  {s.Worth:0.#} ex{(s.Green ? $", likely -{s.Loss:P0} in a week" : "")}{(_skipped.Contains(s.Item) && s.Item != _chosen ? "  skipped" : "")}", s.Green ? Settings.SellNowColor : Settings.TextColor)).ToList();
+            DrawLines(new Vector2(left, y), Settings.ListSize, lines, mouse, true, out int hovered);
+            if (hovered >= 0)
+            {
+                var sale = rows[hovered];
+                if (clicked) { _chosen = sale.Item; _skipped.Remove(sale.Item); _message = $"{sale.Item} is next. Click SELL ONE."; }
+                DrawTip(mouse.X, mouse.Y, Settings.TextColor, [sale.Item, sale.Why, "Click to sell this one next."]);
+            }
+        }
+
+        for (int i = 0; i < buttons.Length; i++)
+        {
+            if (!spots[i].Contains(mouse)) continue;
+            if (Settings.ShowTips && _running == null) DrawTip(spots[i].Center.X, spots[i].Bottom + 30, buttons[i].Color, buttons[i].Tip);
+            if (clicked) { _message = "Working. Hold right click to stop."; _running = buttons[i].Run(); if (_running == null && _message.StartsWith("Working")) _message = ""; }
+        }
+    }
+
+    private string Message() =>
+        _message != "" ? _message
+        : _owned.Items.Count == 0 ? "Click I HAVE once, so I can see what you own."
+        : Next is { } next ? $"Next: {next.Count} {next.Item}, about {next.Worth:0.#} ex" : "Nothing with a green square to sell.";
+
+    // Returns the bottom of the box. hovered is the line under the mouse, or -1
+    private float DrawLines(Vector2 at, RangeNode<float> pixels, List<(string Text, ColorNode Color)> lines, Vector2 mouse, bool highlight, out int hovered)
+    {
+        hovered = -1;
+        using var _ = TextSize.Use(Graphics, pixels);
+        var sizes = lines.Select(l => Graphics.MeasureText(l.Text)).ToList();
+        float line = sizes.Max(s => s.Y) + 4, width = sizes.Max(s => s.X) + Pad * 2, height = line * lines.Count + Pad;
+        Graphics.DrawBox(new RectangleF(at.X, at.Y, width, height), Settings.Background);
+        for (int i = 0; i < lines.Count; i++)
+        {
+            var row = new RectangleF(at.X, at.Y + Pad / 2 + i * line, width, line);
+            if (highlight && row.Contains(mouse)) { hovered = i; Graphics.DrawFrame(row, Color.White, 1); }
+            Graphics.DrawText(lines[i].Text, new Vector2(row.X + Pad, row.Y + 2), lines[i].Color);
+        }
+        return at.Y + height;
+    }
+
+    private void DrawTip(float centre, float top, Color color, string[] lines)
+    {
+        using var _ = TextSize.Use(Graphics, Settings.TipSize);
+        var sizes = lines.Select(l => Graphics.MeasureText(l)).ToList();
+        float line = sizes.Max(s => s.Y) + 2, width = sizes.Max(s => s.X) + Pad * 2, height = line * lines.Length + Pad * 2;
+        var window = GameController.Window.GetWindowRectangleTimeCache;
+        float x = Math.Clamp(centre - width / 2, 0f, Math.Max(0f, window.Width - width)), y = Math.Clamp(top + Gap * 3, 0f, Math.Max(0f, window.Height - height));
+        var box = new RectangleF(x, y, width, height);
+        Graphics.DrawBox(box, Settings.Background);
+        Graphics.DrawFrame(box, color, 2);
+        for (int i = 0; i < lines.Length; i++) Graphics.DrawText(lines[i], new Vector2(x + Pad, y + Pad + i * line), i == 0 ? color : Settings.TextColor);
+    }
+
+    public override void DrawSettings()
+    {
+        base.DrawSettings();
+        ImGui.Separator();
+        ImGui.Text("Never sell these:");
+        foreach (var item in Settings.NeverSell.ToList())
+        {
+            if (ImGui.Button($"Remove##{item}")) Settings.NeverSell.Remove(item);
+            ImGui.SameLine();
+            ImGui.Text(item);
+        }
+        if (ImGui.BeginCombo("Add an item you own", _adding))
+        {
+            foreach (var item in _owned.Items.Keys.Except(Settings.NeverSell).Order())
+                if (ImGui.Selectable(item)) Settings.NeverSell.Add(item);
+            ImGui.EndCombo();
+        }
+    }
+}
