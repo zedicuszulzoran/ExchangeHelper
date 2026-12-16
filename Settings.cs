@@ -28,7 +28,8 @@ public class ExchangeHelperSettings : ISettings
     public RangeNode<int> Pause { get; set; } = new(80, 30, 500);
 
     [Menu("Show Button Tooltips")] public ToggleNode ShowTips { get; set; } = new(true);
-    [Menu("Items Shown In The List")] public RangeNode<int> Rows { get; set; } = new(12, 1, 40);
+    [Menu("Ignore Clicks Behind Plugin Windows", "On: a button does nothing while another plugin's window covers it")] public ToggleNode IgnoreCoveredClicks { get; set; } = new(false);
+    [Menu("Items Shown In The List", "Shows fewer when your orders need the room")] public RangeNode<int> Rows { get; set; } = new(12, 1, 40);
 
     public RangeNode<int> SellButtonSize { get; set; } = new(74, 16, 150);
     public RangeNode<int> FillButtonSize { get; set; } = new(74, 16, 150);

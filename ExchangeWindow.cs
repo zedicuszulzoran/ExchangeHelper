@@ -13,6 +13,7 @@ namespace ExchangeHelper;
 public class ExchangeWindow(GameController game)
 {
     private const string HaveLabel = "I Have", WantLabel = "I Want", PlaceOrderLabel = "place order", Waiting = "Order Listed";
+    private const float OrdersStart = 0.3f; // how far down the window the orders begin
     private const int BuyingIcon = 4, SellingIcon = 5, BuyingCount = 6, SellingCount = 7, StatusText = 3; // inside one order
 
     public CurrencyExchangePanel Panel => game.IngameState.IngameUi.CurrencyExchangePanel is { IsVisible: true } p ? p : null;
@@ -85,6 +86,17 @@ public class ExchangeWindow(GameController game)
 
     /// <summary>Changes whenever the offers on show change.</summary>
     public string OffersShown() => string.Join(";", Buyers().Concat(Sellers()));
+
+    /// <summary>Where your listed orders end. With none, it's the top of the space they would use.</summary>
+    public float OrdersBottom
+    {
+        get
+        {
+            var orders = Panel?.OrderElements?.Where(e => e.IsVisible).Select(e => e.GetClientRect().Bottom).ToList();
+            var panel = Panel?.GetClientRect() ?? default;
+            return orders is { Count: > 0 } ? orders.Max() : panel.Top + panel.Height * OrdersStart;
+        }
+    }
 
     public List<PlacedCurrencyExchangeOrder> Orders => game.IngameState.ServerData.PlacedCurrencyExchangeOrders?.ToList() ?? [];
 

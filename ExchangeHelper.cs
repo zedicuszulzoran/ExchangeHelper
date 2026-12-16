@@ -80,7 +80,12 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
     {
         try
         {
-            if (_window.Panel == null) { _running = null; _wasDown = false; return; }
+            if (_window.Panel == null)
+            {
+                if (_running != null) Say("The exchange closed before I finished.");
+                _running = null; _wasDown = false;
+                return;
+            }
             if (Settings.RecordLayout) _probe.Tick();
             if (DateTime.Now >= _refreshAt) { _refreshAt = DateTime.Now + RefreshEvery; Refresh(); }
             if (_running != null) TaskUtils.RunOrRestart(ref _running, () => null);
@@ -212,16 +217,18 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         ];
     }
 
-    private RectangleF[] Spots(Button[] buttons)
+    // A row along the bottom of the exchange window. On the window and not beside it, because the game gets these clicks
+    // too: a click on the open ground makes you walk off, which closes the exchange.
+    private RectangleF[] Spots(Button[] buttons, RectangleF panel)
     {
-        var panel = _window.Panel.GetClientRect();
-        float x = panel.Right + Pad * 2 + Settings.MoveX, y = panel.Top + Pad + Settings.MoveY;
-        var spots = new RectangleF[buttons.Length];
         using var _ = TextSize.Use(Graphics, Settings.ButtonNameSize);
+        var names = buttons.Select(b => Graphics.MeasureText(b.Name)).ToArray();
+        float x = panel.Left + Pad * 2 + Settings.MoveX, bottom = panel.Bottom - Pad - names.Max(n => n.Y) - 4 + Settings.MoveY;
+        var spots = new RectangleF[buttons.Length];
         for (int i = 0; i < buttons.Length; i++)
         {
-            float column = Math.Max(buttons[i].Size, Graphics.MeasureText(buttons[i].Name).X); // room for the name underneath
-            spots[i] = new RectangleF(x + (column - buttons[i].Size) / 2, y, buttons[i].Size, buttons[i].Size);
+            float column = Math.Max(buttons[i].Size, names[i].X); // room for the name underneath
+            spots[i] = new RectangleF(x + (column - buttons[i].Size) / 2, bottom - buttons[i].Size, buttons[i].Size, buttons[i].Size);
             x += column + Gap * 2;
         }
         return spots;
@@ -232,48 +239,59 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         var cursor = System.Windows.Forms.Cursor.Position;
         var mouse = new Vector2(cursor.X, cursor.Y) - GameController.Window.GetWindowRectangleTimeCache.TopLeft;
         bool down = System.Windows.Forms.Control.MouseButtons == System.Windows.Forms.MouseButtons.Left;
-        bool clicked = down && !_wasDown && _running == null && GameController.Window.IsForeground() && !ImGui.GetIO().WantCaptureMouse;
+        bool pressed = down && !_wasDown && _running == null;
+        bool clicked = pressed && GameController.Window.IsForeground() && !(Settings.IgnoreCoveredClicks && ImGui.GetIO().WantCaptureMouse);
         _wasDown = down;
 
+        var panel = _window.Panel.GetClientRect();
         var buttons = Buttons();
-        var spots = Spots(buttons);
-        float left = spots.Min(s => s.Left), y = spots.Max(s => s.Bottom) + 4;
+        var spots = Spots(buttons, panel);
+        float right = spots.Max(s => s.Right);
         using (TextSize.Use(Graphics, Settings.ButtonNameSize))
-        {
-            float tall = 0;
             for (int i = 0; i < buttons.Length; i++)
             {
                 Graphics.DrawImage(IconName(buttons[i].Icon), spots[i], buttons[i].Color);
                 var size = Graphics.MeasureText(buttons[i].Name);
-                var at = new Vector2(spots[i].Center.X - size.X / 2, y);
-                left = Math.Min(left, at.X);
+                var at = new Vector2(spots[i].Center.X - size.X / 2, spots.Max(s => s.Bottom) + 4);
+                right = Math.Max(right, at.X + size.X);
                 Graphics.DrawBox(new RectangleF(at.X - 3, at.Y, size.X + 6, size.Y), Settings.Background);
                 Graphics.DrawText(buttons[i].Name, at, buttons[i].Color);
-                tall = Math.Max(tall, size.Y);
             }
-            y += tall + Gap;
-        }
 
-        y = DrawLines(new Vector2(left, y), Settings.MessageSize, [(Message(), Settings.SellNowColor)], mouse, false, out _) + Gap;
-        var rows = _sales.Take(Settings.Rows.Value).ToList();
-        if (rows.Count > 0)
-        {
-            var lines = rows.Select(s => ($"{(s == Next ? "> " : "  ")}{s.Count} {s.Item}  {s.Worth:0.#} ex{(s.Green ? $", likely -{s.Loss:P0} in a week" : "")}{(_skipped.Contains(s.Item) && s.Item != _chosen ? "  skipped" : "")}", s.Green ? Settings.SellNowColor : Settings.TextColor)).ToList();
-            DrawLines(new Vector2(left, y), Settings.ListSize, lines, mouse, true, out int hovered);
-            if (hovered >= 0)
-            {
-                var sale = rows[hovered];
-                if (clicked) { _chosen = sale.Item; _skipped.Remove(sale.Item); _message = $"{sale.Item} is next. Click SELL ONE."; }
-                DrawTip(mouse.X, mouse.Y, Settings.TextColor, [sale.Item, sale.Why, "Click to sell this one next."]);
-            }
-        }
+        DrawNotes(new Vector2(right + Pad * 2, panel.Bottom - Pad + Settings.MoveY), mouse, clicked);
 
         for (int i = 0; i < buttons.Length; i++)
         {
             if (!spots[i].Contains(mouse)) continue;
-            if (Settings.ShowTips && _running == null) DrawTip(spots[i].Center.X, spots[i].Bottom + 30, buttons[i].Color, buttons[i].Tip);
+            if (Settings.ShowTips && _running == null) DrawTip(spots[i].Center.X, spots[i].Top, buttons[i].Color, buttons[i].Tip, above: true);
+            if (pressed) LogMessage($"ExchangeHelper: {buttons[i].Name} pressed{(clicked ? "" : ", but another window is in front")}.");
             if (clicked) { _message = "Working. Hold right click to stop."; _running = buttons[i].Run(); if (_running == null && _message.StartsWith("Working")) _message = ""; }
         }
+    }
+
+    // The message and the list, to the right of the buttons and built upwards. The list only uses the space your orders leave free
+    private void DrawNotes(Vector2 corner, Vector2 mouse, bool clicked)
+    {
+        float messageTop = corner.Y - BoxHeight(Settings.MessageSize, 1);
+        DrawLines(new Vector2(corner.X, messageTop), Settings.MessageSize, [(Message(), Settings.SellNowColor)], mouse, false, out _);
+
+        float free = messageTop - Gap - _window.OrdersBottom;
+        int fits = Settings.Rows.Value;
+        while (fits > 0 && BoxHeight(Settings.ListSize, fits) > free) fits--;
+        var rows = _sales.Take(fits).ToList();
+        if (rows.Count == 0) return;
+        var lines = rows.Select(s => ($"{(s == Next ? "> " : "  ")}{s.Count} {s.Item}  {s.Worth:0.#} ex{(s.Green ? $", likely -{s.Loss:P0} in a week" : "")}{(_skipped.Contains(s.Item) && s.Item != _chosen ? "  skipped" : "")}", s.Green ? Settings.SellNowColor : Settings.TextColor)).ToList();
+        DrawLines(new Vector2(corner.X, messageTop - Gap - BoxHeight(Settings.ListSize, rows.Count)), Settings.ListSize, lines, mouse, true, out int hovered);
+        if (hovered < 0) return;
+        var sale = rows[hovered];
+        if (clicked) { _chosen = sale.Item; _skipped.Remove(sale.Item); _message = $"{sale.Item} is next. Click SELL ONE."; }
+        DrawTip(mouse.X, mouse.Y, Settings.TextColor, [sale.Item, sale.Why, "Click to sell this one next."], above: true);
+    }
+
+    private float BoxHeight(RangeNode<float> pixels, int lines)
+    {
+        using var _ = TextSize.Use(Graphics, pixels);
+        return (Graphics.MeasureText("Ay").Y + 4) * lines + Pad;
     }
 
     private string Message() =>
@@ -298,13 +316,13 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         return at.Y + height;
     }
 
-    private void DrawTip(float centre, float top, Color color, string[] lines)
+    private void DrawTip(float centre, float top, Color color, string[] lines, bool above = false)
     {
         using var _ = TextSize.Use(Graphics, Settings.TipSize);
         var sizes = lines.Select(l => Graphics.MeasureText(l)).ToList();
         float line = sizes.Max(s => s.Y) + 2, width = sizes.Max(s => s.X) + Pad * 2, height = line * lines.Length + Pad * 2;
         var window = GameController.Window.GetWindowRectangleTimeCache;
-        float x = Math.Clamp(centre - width / 2, 0f, Math.Max(0f, window.Width - width)), y = Math.Clamp(top + Gap * 3, 0f, Math.Max(0f, window.Height - height));
+        float x = Math.Clamp(centre - width / 2, 0f, Math.Max(0f, window.Width - width)), y = Math.Clamp(above ? top - height - Gap * 2 : top + Gap * 3, 0f, Math.Max(0f, window.Height - height));
         var box = new RectangleF(x, y, width, height);
         Graphics.DrawBox(box, Settings.Background);
         Graphics.DrawFrame(box, color, 2);
