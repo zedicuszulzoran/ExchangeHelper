@@ -46,6 +46,24 @@ public class Hand(GameController game, Func<int> pauseMs)
         return false;
     }
 
+    /// <summary>Waits until something has stopped moving, such as a window that's still sliding open.</summary>
+    public async SyncTask<bool> Settle(Func<RectangleF> where, int stillMs = 60, int timeoutMs = 1500)
+    {
+        var last = where();
+        var since = DateTime.Now;
+        var giveUp = since.AddMilliseconds(timeoutMs);
+        while (DateTime.Now < giveUp && (DateTime.Now - since).TotalMilliseconds < stillMs)
+        {
+            if (Stopped) return false;
+            await TaskUtils.NextFrame();
+            var now = where();
+            if (now.X == last.X && now.Y == last.Y && now.Width == last.Width) continue;
+            last = now;
+            since = DateTime.Now;
+        }
+        return !Stopped;
+    }
+
     /// <summary>The press that started the task has to be let go before anything else is clicked.</summary>
     public async SyncTask<bool> WaitForRelease() => await Until(() => System.Windows.Forms.Control.MouseButtons == System.Windows.Forms.MouseButtons.None);
 

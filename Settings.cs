@@ -27,6 +27,9 @@ public class ExchangeHelperSettings : ISettings
     [Menu("Pause Between Clicks", "In milliseconds. Raise it if the game misses clicks")]
     public RangeNode<int> Pause { get; set; } = new(80, 30, 500);
 
+    [Menu("Tries For Each Click", "How often to try again when the game misses a click")]
+    public RangeNode<int> Tries { get; set; } = new(3, 1, 10);
+
     [Menu("Show Button Tooltips")] public ToggleNode ShowTips { get; set; } = new(true);
     [Menu("Ignore Clicks Behind Plugin Windows", "On: a button does nothing while another plugin's window covers it")] public ToggleNode IgnoreCoveredClicks { get; set; } = new(false);
     [Menu("Items Shown In The List", "Shows fewer when your orders need the room")] public RangeNode<int> Rows { get; set; } = new(12, 1, 40);

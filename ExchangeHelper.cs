@@ -53,7 +53,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         foreach (var icon in Icons) LoadIcon(icon);
         _window = new ExchangeWindow(GameController);
         _hand = new Hand(GameController, () => Settings.Pause.Value);
-        _tasks = new Tasks(_window, _hand, Say);
+        _tasks = new Tasks(_window, _hand, Say, text => LogMessage("ExchangeHelper: " + text), () => Settings.Tries.Value);
         _probe = new LayoutProbe(GameController, ConfigDirectory);
         try
         {
@@ -154,7 +154,12 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         if (!await _tasks.OpenOwned()) return false;
         Save(_window.Owned());
         Refresh();
-        if (Next is { } next) return await PickAndFill(next);
+        if (Next is { } next)
+        {
+            if (await PickAndFill(next)) return true;
+            if (!_hand.Stopped) await _tasks.CloseList(); // the open list hides the buttons and the message
+            return false;
+        }
         var why = _waiting ? "Waiting for NinjaPricer. Its green boxes decide what to sell." : _sales.Count > 0 ? "You skipped everything on the list. Click SKIP to start again." : "Nothing you own has a green square right now.";
         await _tasks.CloseList();
         Say(why);

@@ -10,9 +10,9 @@ namespace ExchangeHelper;
 /// The three tasks. Each runs once for one click of its button and then stops.
 /// None of them presses "place order": that's always left to the player.
 /// </summary>
-public class Tasks(ExchangeWindow window, Hand hand, Action<string> say)
+public class Tasks(ExchangeWindow window, Hand hand, Action<string> say, Action<string> note, Func<int> tries)
 {
-    private const int MostScrolls = 60, OffersTimeoutMs = 2500;
+    private const int MostScrolls = 60, OffersTimeoutMs = 2500, ChosenTimeoutMs = 1200;
 
     /// <summary>Opens the "I Have" list, which is the only place that says what you own.</summary>
     public async SyncTask<bool> OpenOwned()
@@ -29,8 +29,15 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say)
         if (window.Picker != null) return Stop("Close the item list first, then try again.");
         var slot = have ? window.HaveSlot : window.WantSlot;
         if (slot == null) return Stop("I can't find the item boxes. The game may have changed.");
-        if (!await hand.Click(slot.GetClientRect())) return Stop();
-        return await hand.Until(() => have ? window.HavePickerOpen : window.WantPickerOpen) || Stop("The item list didn't open.");
+        bool Open() => have ? window.HavePickerOpen : window.WantPickerOpen;
+        for (int i = 1; i <= tries(); i++)
+        {
+            if (!await hand.Settle(() => slot.GetClientRect()) || !await hand.Click(slot.GetClientRect())) return Stop();
+            if (await hand.Until(Open, ChosenTimeoutMs)) return true;
+            if (hand.Stopped) return Stop();
+            note($"try {i}: the {(have ? "I Have" : "I Want")} list didn't open.");
+        }
+        return Stop("The item list didn't open.");
     }
 
     /// <summary>Chooses the item to sell and the currency to get for it.</summary>
@@ -39,7 +46,7 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say)
         if (!await hand.WaitForRelease()) return Stop();
         // An open list has to be used even for the same item, or it would stay in the way
         if ((window.HavePickerOpen || window.Panel?.OfferedItemType?.BaseName != item) && !await Choose(have: true, item)) return false;
-        if (window.Panel?.WantedItemType?.BaseName != currency && !await Choose(have: false, currency)) return false;
+        if ((window.WantPickerOpen || window.Panel?.WantedItemType?.BaseName != currency) && !await Choose(have: false, currency)) return false;
         say($"Picked {item}.");
         return true;
     }
@@ -50,7 +57,11 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say)
         var offers = new List<(string Currency, Amounts Amounts)>();
         foreach (var currency in currencies)
         {
-            if (!await Pick(item, currency)) return false;
+            if (!await Pick(item, currency))
+            {
+                if (hand.Stopped || window.Panel == null) return false;
+                continue; // the other currency can still be used
+            }
             offers.Add((currency, SaleMath.Price(owned, window.Buyers(), window.Sellers(), mode)));
         }
         var best = SaleMath.BestCurrency(offers, unitValue);
@@ -58,15 +69,24 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say)
         return await Pick(item, best);
     }
 
+    // The game sometimes misses a click, so each choice is checked and tried again before giving up
     private async SyncTask<bool> Choose(bool have, string item)
     {
-        if (!(have ? window.HavePickerOpen : window.WantPickerOpen) && !await OpenList(have)) return false;
-        if (!await hand.Until(() => window.Option(item) != null)) return Stop($"{item} isn't in the list.");
-        if (!await ScrollTo(item)) return false;
-        string before = window.OffersShown();
-        if (!await hand.Click(window.Option(item).GetClientRect())) return Stop();
         bool Chosen() => window.Picker == null && (have ? window.Panel?.OfferedItemType : window.Panel?.WantedItemType)?.BaseName == item;
-        if (!await hand.Until(Chosen)) return Stop($"{item} didn't get picked. Click SELL ONE to try again.");
+        string before = window.OffersShown();
+        for (int i = 1; i <= tries() && !Chosen(); i++)
+        {
+            if (!(have ? window.HavePickerOpen : window.WantPickerOpen) && !await OpenList(have)) return false;
+            if (!await hand.Until(() => window.Option(item) != null)) return Stop($"{item} isn't in the list.");
+            if (!await ScrollTo(item)) return false;
+            if (!await hand.Settle(() => window.Option(item)?.GetClientRect() ?? default)) return Stop();
+            // Looked up again, because the list can have moved on since
+            if (window.Option(item)?.GetClientRect() is not { } target || !await hand.Click(target)) return Stop();
+            if (await hand.Until(Chosen, ChosenTimeoutMs)) break;
+            if (hand.Stopped) return Stop();
+            note($"try {i}: clicked {item} at {target.Center.X:0},{target.Center.Y:0}, list {(window.Picker == null ? "closed" : "still open")}, box says {(have ? window.Panel?.OfferedItemType : window.Panel?.WantedItemType)?.BaseName ?? "nothing"}.");
+        }
+        if (!Chosen()) return Stop($"{item} didn't get picked. Click SELL ONE to try again.");
         // The offers for the old pair can stay on show for a moment. With no offers at all this just runs out of time
         if (window.Panel?.OfferedItemType != null && window.Panel.WantedItemType != null)
             await hand.Until(() => window.OffersShown() is { Length: > 0 } now && now != before, OffersTimeoutMs);
