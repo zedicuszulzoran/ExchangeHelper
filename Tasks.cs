@@ -14,11 +14,31 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say)
 {
     private const int MostScrolls = 60, OffersTimeoutMs = 2500;
 
+    /// <summary>Opens the "I Have" list, which is the only place that says what you own.</summary>
+    public async SyncTask<bool> OpenOwned()
+    {
+        if (!await hand.WaitForRelease()) return Stop();
+        if (!window.HavePickerOpen && !await OpenList(have: true)) return false;
+        return await hand.Until(() => window.Owned().Count > 0) || Stop("The I Have list is empty, so there's nothing to sell.");
+    }
+
+    public async SyncTask<bool> CloseList() => window.PickerClose is not { } close || await hand.Click(close.GetClientRect());
+
+    private async SyncTask<bool> OpenList(bool have)
+    {
+        if (window.Picker != null) return Stop("Close the item list first, then try again.");
+        var slot = have ? window.HaveSlot : window.WantSlot;
+        if (slot == null) return Stop("I can't find the item boxes. The game may have changed.");
+        if (!await hand.Click(slot.GetClientRect())) return Stop();
+        return await hand.Until(() => have ? window.HavePickerOpen : window.WantPickerOpen) || Stop("The item list didn't open.");
+    }
+
     /// <summary>Chooses the item to sell and the currency to get for it.</summary>
     public async SyncTask<bool> Pick(string item, string currency)
     {
         if (!await hand.WaitForRelease()) return Stop();
-        if (window.Panel?.OfferedItemType?.BaseName != item && !await Choose(have: true, item)) return false;
+        // An open list has to be used even for the same item, or it would stay in the way
+        if ((window.HavePickerOpen || window.Panel?.OfferedItemType?.BaseName != item) && !await Choose(have: true, item)) return false;
         if (window.Panel?.WantedItemType?.BaseName != currency && !await Choose(have: false, currency)) return false;
         say($"Picked {item}.");
         return true;
@@ -40,15 +60,7 @@ public class Tasks(ExchangeWindow window, Hand hand, Action<string> say)
 
     private async SyncTask<bool> Choose(bool have, string item)
     {
-        bool Open() => have ? window.HavePickerOpen : window.WantPickerOpen;
-        if (!Open())
-        {
-            if (window.Picker != null) { say("Close the item list first, then try again."); return false; }
-            var slot = have ? window.HaveSlot : window.WantSlot;
-            if (slot == null) { say("I can't find the item boxes. The game may have changed."); return false; }
-            if (!await hand.Click(slot.GetClientRect())) return Stop();
-            if (!await hand.Until(Open)) return Stop("The item list didn't open.");
-        }
+        if (!(have ? window.HavePickerOpen : window.WantPickerOpen) && !await OpenList(have)) return false;
         if (!await hand.Until(() => window.Option(item) != null)) return Stop($"{item} isn't in the list.");
         if (!await ScrollTo(item)) return false;
         string before = window.OffersShown();

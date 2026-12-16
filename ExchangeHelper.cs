@@ -53,7 +53,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         foreach (var icon in Icons) LoadIcon(icon);
         _window = new ExchangeWindow(GameController);
         _hand = new Hand(GameController, () => Settings.Pause.Value);
-        _tasks = new Tasks(_window, _hand, text => _message = text);
+        _tasks = new Tasks(_window, _hand, Say);
         _probe = new LayoutProbe(GameController, ConfigDirectory);
         try
         {
@@ -143,11 +143,23 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
 
     private Sale Next => _sales.FirstOrDefault(s => s.Item == _chosen) ?? _sales.FirstOrDefault(s => !_skipped.Contains(s.Item));
 
-    private SyncTask<bool> SellOne()
+    // Reads what you own first, so the list is right however much you've looted or used since last time
+    private async SyncTask<bool> SellOne()
     {
-        if (Next is { } next) return PickAndFill(next);
-        _message = _owned.Items.Count == 0 ? "Click I HAVE once, so I can see what you own." : "Nothing left to sell.";
-        return null;
+        if (!await _tasks.OpenOwned()) return false;
+        Save(_window.Owned());
+        Refresh();
+        if (Next is { } next) return await PickAndFill(next);
+        var why = _waiting ? "Waiting for NinjaPricer. Its green boxes decide what to sell." : _sales.Count > 0 ? "You skipped everything on the list. Click SKIP to start again." : "Nothing you own has a green square right now.";
+        await _tasks.CloseList();
+        Say(why);
+        return false;
+    }
+
+    private void Say(string text)
+    {
+        _message = text;
+        LogMessage("ExchangeHelper: " + text);
     }
 
     private SyncTask<bool> FillAmounts()
@@ -155,7 +167,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         var item = _window.Panel?.OfferedItemType?.BaseName;
         if (item == null) { _message = "Pick an item first."; return null; }
         int spare = _owned.Items.GetValueOrDefault(item) - Settings.KeepBack.Value;
-        if (spare <= 0) { _message = $"I don't know how many {item} you own. Click I HAVE once."; return null; }
+        if (spare <= 0) { _message = $"I don't know how many {item} you own. Click SELL ONE instead."; return null; }
         return _tasks.Fill(spare, Price);
     }
 
@@ -193,7 +205,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
         string price = Settings.WaitForBetterPrice ? "Matches the cheapest other seller." : "Uses a price that should sell straight away.";
         return
         [
-            new("one", "SELL ONE", Settings.SellButtonSize, Settings.SellButtonColor, ["SELL ONE", Next is { } n ? $"Picks {n.Item} and fills in the amounts." : "Nothing to sell right now.", price, Currencies.Length > 1 ? "Checks Exalts and Chaos, and uses the better one." : $"Gets you {Currencies[0]}s.", "Then you press PLACE ORDER yourself."], SellOne),
+            new("one", "SELL ONE", Settings.SellButtonSize, Settings.SellButtonColor, ["SELL ONE", "Checks what you own, picks the best thing to sell", Next is { } n ? $"(looks like {n.Item}) and fills in the amounts." : "and fills in the amounts.", price, Currencies.Length > 1 ? "Checks Exalts and Chaos, and uses the better one." : $"Gets you {Currencies[0]}s.", "Then you press PLACE ORDER yourself."], SellOne),
             new("two", "FILL", Settings.FillButtonSize, Settings.FillButtonColor, ["FILL AGAIN", "For an item you picked yourself, or to", "update the amounts for the latest price."], FillAmounts),
             new("collect", ready > 0 ? $"COLLECT {ready}" : "COLLECT", Settings.CollectButtonSize, Settings.CollectButtonColor, ["COLLECT", "Takes the items from one finished order.", ready > 0 ? $"{ready} ready. Click once for each." : "Nothing is ready yet."], () => _tasks.Collect()),
             new("skip", "SKIP", Settings.SkipButtonSize, Settings.SkipButtonColor, ["SKIP", "Leaves this item and goes to the next one."], Skip)
@@ -266,7 +278,7 @@ public class ExchangeHelper : BaseSettingsPlugin<ExchangeHelperSettings>
 
     private string Message() =>
         _message != "" ? _message
-        : _owned.Items.Count == 0 ? "Click I HAVE once, so I can see what you own."
+        : _owned.Items.Count == 0 ? "Click SELL ONE to start."
         : Next is { } next ? $"Next: {next.Count} {next.Item}, about {next.Worth:0.#} ex" : "Nothing with a green square to sell.";
 
     // Returns the bottom of the box. hovered is the line under the mouse, or -1

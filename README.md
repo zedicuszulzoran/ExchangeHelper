@@ -13,4 +13,4 @@ Hold right click to stop. The plugin never presses Place Order.
 
 1. Put this folder in `Plugins/Source` and start ExileCore2.
 2. It needs a NinjaPricer with `NinjaPrice.GetSellNow`: https://github.com/zedicuszulzoran/NinjaPricer
-3. Open the exchange and click **I Have** once, so it can see what you own.
+3. Open the exchange and click **SELL ONE**. It reads what you own from the I Have list first.

@@ -40,6 +40,11 @@ public class ExchangeWindow(GameController game)
 
     public Element PlaceOrderButton => Panel?.Children.FirstOrDefault(c => c.Children.Any(g => g.Text == PlaceOrderLabel));
 
+    /// <summary>The X of the open item list: the small square box in its top right corner.</summary>
+    public Element PickerClose => Picker is not { } picker ? null : picker.Children
+        .Where(c => c.ChildCount == 0 && c.GetClientRect() is { Width: > 20, Height: > 20 } r && Math.Abs(r.Width - r.Height) < 5 && r.Center.X > picker.GetClientRect().Center.X && r.Top < picker.GetClientRect().Top + r.Height * 2)
+        .OrderByDescending(c => c.GetClientRect().X).FirstOrDefault();
+
     /// <summary>What you own, by name. Only the "I Have" list knows.</summary>
     public Dictionary<string, int> Owned()
     {
